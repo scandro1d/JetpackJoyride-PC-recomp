@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 project(JetpackJoyride
     VERSION 0.1.0
     LANGUAGES C CXX
-    DESCRIPTION "Recompiled PS3 game project (ps3recomp)"
+    DESCRIPTION "Jetpack Joyride Deluxe (NPUB31615) PC port"
 )
 
 # ---------------------------------------------------------------------------
@@ -160,7 +160,7 @@ elseif(PORT_ENABLE_SPU)
              "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
         # Generated beside the lift; each is present only once its generator
         # has been run, so each is included only if it is actually here.
-        foreach(gen IN ITEMS spu_workloads.c jobmods_register.c taskset_policy_bytes.c)
+        foreach(gen IN ITEMS spu_workloads.c jobmods_register.c taskset_policy_bytes.c atrac_plugin.c)
             if(EXISTS "${SPU_DIR}/${gen}")
                 list(APPEND SPU_SOURCES "${SPU_DIR}/${gen}")
             else()
@@ -172,9 +172,16 @@ elseif(PORT_ENABLE_SPU)
     endif()
 endif()
 
+# The PC port layer: settings menu, post-processing, rebinding (Windows).
+if(WIN32)
+    file(GLOB JJ_PORT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/port/*.cpp")
+endif()
+
 add_executable(${PROJECT_NAME}
     main.cpp
     stubs.cpp
+    port_extension.cpp
+    ${JJ_PORT_SOURCES}
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}
@@ -214,6 +221,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     "${PS3RECOMP_DIR}/runtime/syscalls"
     "${PS3RECOMP_DIR}/runtime/platform"        # win32_compat.h and friends
     "${PS3RECOMP_DIR}/libs/video"
+    "${PS3RECOMP_DIR}/libs/input"
     "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
@@ -292,6 +300,12 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
+# Build extensions (optional; see cmake/PortExtensions.cmake)
+# ---------------------------------------------------------------------------
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PortExtensions.cmake")
+port_apply_extensions(${PROJECT_NAME})
+
+# ---------------------------------------------------------------------------
 # Install
 # ---------------------------------------------------------------------------
 install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION bin)
@@ -307,7 +321,7 @@ install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION bin)
 # attaches to the same window again. One Objective-C file and no runtime
 # library, so it builds in seconds:
 #
-#   ./JetpackJoyride_window [--title T] [--size WxH] -- ./JetpackJoyride <args>
+#   ./MyGameRecomp_window [--title T] [--size WxH] -- ./MyGameRecomp <args>
 if(APPLE)
     enable_language(OBJC)
     add_executable(${PROJECT_NAME}_window "${PS3RECOMP_DIR}/tools/host_window/host_window.m")

@@ -1,0 +1,75 @@
+{
+  "comment": "Run-time instruction switches for ppu_lifter --insn-patches (scripts/lift.ps1). Each is lifted as `if (guard) {new} else {orig}`; the port sets the guard (project/port/jj_shop.cpp).",
+  "patches": [
+    {
+      "addr": "0x0025CAA4",
+      "orig": "0x80DC02BC",
+      "new": "0x80DC02F8",
+      "guard": "g_jj_menu_skip_dead",
+      "note": "Title menu navigation (func_0025C538): Credits' down neighbour is the bottom row (+0x2F8) instead of Leaderboards (+0x2BC)."
+    },
+    {
+      "addr": "0x0025CB2C",
+      "orig": "0x80BC02CC",
+      "new": "0x80BC02E8",
+      "guard": "g_jj_menu_skip_dead",
+      "note": "Bottom-row button +0x2C4: up neighbour is Credits (+0x2E8) instead of Facebook (+0x2CC)."
+    },
+    {
+      "addr": "0x0025CB4C",
+      "orig": "0x80BC02CC",
+      "new": "0x80BC02E8",
+      "guard": "g_jj_menu_skip_dead",
+      "note": "Bottom-row button +0x2F8: up neighbour is Credits instead of Facebook."
+    },
+    {
+      "addr": "0x0025CB6C",
+      "orig": "0x80BC02CC",
+      "new": "0x80BC02E8",
+      "guard": "g_jj_menu_skip_dead",
+      "note": "Bottom-row button +0x2FC: up neighbour is Credits instead of Facebook."
+    },
+    {
+      "addr": "0x00231318",
+      "orig": "0x3C8000A0",
+      "new": "0x3C8000A1",
+      "guard": "g_jj_menu_skip_dead",
+      "note": "Shop price (func_00230D64): the S.A.M. Mystery Reward's \"N/A\" (0xA029A8) becomes \"UNLOCKED\" at 0xA13C78, written by project/port/jj_shop.cpp (high half)."
+    },
+    {
+      "addr": "0x00231320",
+      "orig": "0x308429A8",
+      "new": "0x30843C78",
+      "guard": "g_jj_menu_skip_dead",
+      "note": "Low half of the same address."
+    },
+    {
+      "addr": "0x003998D4",
+      "orig": "0x38A00001",
+      "new": "0x38A00003",
+      "guard": "g_jj_sprite_clamp",
+      "note": "Sprite texture bind (func_00399840 / func_0039A3D0, both cellGcmSetTextureAddress with S, T, R = WRAP): S and T clamp to edge instead. With WRAP and linear filtering, a sprite whose texture ends in a transparent margin picks up the opaque column from the far side on its outermost pixel: the title tray's panel left a 1px dark line beside it. Sprites never tile by UV here (gameplay checked)."
+    },
+    {
+      "addr": "0x003998D8",
+      "orig": "0x38C00001",
+      "new": "0x38C00003",
+      "guard": "g_jj_sprite_clamp",
+      "note": "T of the same call."
+    },
+    {
+      "addr": "0x0039A450",
+      "orig": "0x38A00001",
+      "new": "0x38A00003",
+      "guard": "g_jj_sprite_clamp",
+      "note": "S, the other binder (func_0039A3D0)."
+    },
+    {
+      "addr": "0x0039A464",
+      "orig": "0x38C00001",
+      "new": "0x38C00003",
+      "guard": "g_jj_sprite_clamp",
+      "note": "T of the same call."
+    }
+  ]
+}

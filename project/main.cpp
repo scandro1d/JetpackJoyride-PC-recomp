@@ -38,13 +38,16 @@
  * names over pthreads and mmap, so the call sites below are written once. */
 #include "win32_compat.h"
 
+#include "port_extension.h"   /* optional build extensions (PORT_EXTENSIONS) */
+
+#include <atomic>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #ifndef _WIN32
-#include <sys/mman.h>   /* mmap: the guest arena, see alloc_guest_vm */
+#include "guest_arena.h"   /* the 4 GB aligned guest arena, see alloc_guest_vm */
 #endif
 
 #if defined(__APPLE__)
@@ -110,6 +113,7 @@ void     cellGcmTickVBlank(void);
 void     cellGcmTickFlip(void);
 int      cellGcm_take_flip_pending(void);
 void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
+void     cellGcm_fifo_kick_wait(unsigned ms); /* idle wait, woken by a kick */
 unsigned cellGcm_flip_request_count(void);
 }
 
@@ -163,8 +167,13 @@ extern "C" int  rsx_null_backend_pump_messages(void);
 #define VM_SIZE       0x100010000ull   /* the full 32-bit guest space + a 64K guard */
 #define STACK_TOP     0x0FF00000u      /* main-thread stack, below the 0x10000000 segment */
 #define STACK_SIZE    0x00100000u      /* what the main thread is told it has */
-#define WINDOW_WIDTH  1280
-#define WINDOW_HEIGHT 720
+/* The title renders 1920x1080; the backbuffer matches it so the live engine
+ * treats the game's display buffer as the backbuffer. The window itself
+ * opens smaller and the swap chain scales. */
+#define WINDOW_WIDTH  1920
+#define WINDOW_HEIGHT 1080
+#define WINDOW_START_W 1280
+#define WINDOW_START_H 720
 
 /* ---------------------------------------------------------------------------
  * Frame clock
@@ -189,45 +198,96 @@ extern "C" unsigned ppu_boot_frames_presented(void)
     return (unsigned)g_frames_presented;
 }
 
-#include "settings_menu.h" /* SETTINGS_PATCH */
-/* LIVEDRAW_PATCH: opt-in live NV4097 -> D3D12 engine (libs/video/rsx_live_draw.c), selected by RSX_LIVE_DRAW=1 */
-extern "C" int      rsx_live_draw_enabled(void);
-extern "C" int      rsx_live_draw_init(void* hwnd, uint32_t w, uint32_t h,
-                                       const uint8_t* (*guest_ptr)(void*, uint32_t, uint32_t, uint32_t), void* user);
-extern "C" void     rsx_live_draw_present(uint32_t buffer_id);
-extern "C" int      rsx_null_backend_init(uint32_t w, uint32_t h, const char* title);
-extern "C" int      rsx_null_backend_pump_messages(void);
-extern "C" void*    rsx_null_backend_get_hwnd(void);
-extern "C" void     rsx_null_backend_suppress_present(int on);
+#ifdef _WIN32
+/* Live NV4097 -> D3D12 engine (libs/video/rsx_live_draw.c), wired the way the
+ * SDK's own boot harness (runtime/ppu/tests/boot_main.cpp) does it. The null
+ * backend opens the window and the engine owns presentation. This title's
+ * frames only reach the screen through this engine, so it is the default here
+ * (RSX_LIVE_DRAW=0 opts out). */
+extern "C" int   rsx_live_draw_enabled(void);
+extern "C" int   rsx_live_draw_init(void* hwnd, uint32_t w, uint32_t h,
+                                    const uint8_t* (*guest_ptr)(void*, uint32_t, uint32_t, uint32_t),
+                                    void* user);
+extern "C" void  rsx_live_draw_present(uint32_t buffer_id);
+extern "C" int   rsx_null_backend_init(uint32_t w, uint32_t h, const char* title);
+extern "C" int   rsx_null_backend_pump_messages(void);
+extern "C" void* rsx_null_backend_get_hwnd(void);
+extern "C" void  rsx_null_backend_suppress_present(int on);
 extern "C" uint32_t cellGcmResolveLocated(int local, uint32_t offset);
 extern "C" uint32_t cellGcmResolveIO(uint32_t offset);
 extern "C" unsigned cellGcmGetCurrentDisplayBufferId(void);
+extern "C" const uint8_t* rsx_dsp_ae_ring_ptr(uint32_t offset, uint32_t bytes);  /* rsx_dispatch.c */
+
 static int s_rsx_live = 0;
-extern "C" const uint8_t* rsx_synth_idx_ptr(uint32_t off, uint32_t bytes); /* ARRAYELEM_PATCH */
+extern "C" void jj_port_window_ready(void* hwnd);   /* port/jj_settings.cpp */
+
+/* (location, offset) -> host pointer; location 0 = RSX local VRAM, 1 = main/IO. */
 static const uint8_t* rsx_live_guest_ptr(void*, uint32_t location, uint32_t offset, uint32_t min_bytes)
 {
-    if (offset >= 0xF0000000u) return rsx_synth_idx_ptr(offset - 0xF0000000u, min_bytes);
     if (!vm_base) return nullptr;
     uint32_t ea;
     if (location == 0) ea = cellGcmResolveLocated(1, offset);
-    else { ea = cellGcmResolveIO(offset); if (!ea) ea = cellGcmResolveLocated(0, offset); }
+    else {
+        /* ARRAY_ELEMENT draws: the dispatcher's host index ring. */
+        if (const uint8_t* ring = rsx_dsp_ae_ring_ptr(offset, min_bytes)) return ring;
+        ea = cellGcmResolveIO(offset);
+        if (!ea) ea = cellGcmResolveLocated(0, offset);
+    }
     if (!ea || ea == 0xFFFFFFFFu || (uint64_t)ea + min_bytes > 0x100000000ull) return nullptr;
     return (const uint8_t*)vm_base + ea;
 }
-static void rsx_present_frame(void)
+
+static int rsx_init_window(uint32_t w, uint32_t h, const char* title)
+{
+    if (!getenv("RSX_LIVE_DRAW")) _putenv("RSX_LIVE_DRAW=1");
+    if (rsx_live_draw_enabled()) {
+        if (rsx_null_backend_init(w, h, title) == 0 &&
+            rsx_live_draw_init(rsx_null_backend_get_hwnd(), w, h, rsx_live_guest_ptr, nullptr) == 0) {
+            s_rsx_live = 1;
+            rsx_null_backend_suppress_present(1);
+            HWND hw = (HWND)rsx_null_backend_get_hwnd();
+            RECT wr = {0, 0, WINDOW_START_W, WINDOW_START_H};
+            AdjustWindowRect(&wr, (DWORD)GetWindowLongPtrA(hw, GWL_STYLE), FALSE);
+            SetWindowPos(hw, NULL, 0, 0, wr.right - wr.left, wr.bottom - wr.top,
+                         SWP_NOMOVE | SWP_NOZORDER);
+            fprintf(stderr, "[rsx] live-draw engine up (D3D12)\n");
+            jj_port_window_ready(hw);     /* port/: settings menu, post-processing */
+            return 0;
+        }
+        fprintf(stderr, "[rsx] live-draw init FAILED -- falling back to the D3D12 backend\n");
+    }
+    return rsx_backend_init(w, h, title);
+}
+static void rsx_present(void)
 {
     if (s_rsx_live) rsx_live_draw_present(cellGcmGetCurrentDisplayBufferId());
     else            rsx_backend_present();
 }
-static int rsx_pump_messages(void)
-{ static int sm_once = 0; if (s_rsx_live) { if (!sm_once) { sm_once = 1; sm::init(); } sm::pump(); }
-  return s_rsx_live ? rsx_null_backend_pump_messages() : rsx_backend_pump(); }
+static int rsx_pump(void)
+{
+    return s_rsx_live ? rsx_null_backend_pump_messages() : rsx_backend_pump();
+}
+#else
+#  define rsx_init_window rsx_backend_init
+#  define rsx_present     rsx_backend_present
+#  define rsx_pump        rsx_backend_pump
+#endif
+
 static void present_guest_frame(void)
 {
-    rsx_present_frame();
+    rsx_present();
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
     InterlockedIncrement(&g_frames_presented);
+}
+
+/* Guest vblank rate. Overridden by the settings layer (port/settings.cpp). */
+extern "C" int __attribute__((weak)) jj_tick_hz(void)
+{
+    static int hz = 0;
+    if (!hz) { const char* e = getenv("JJ_HZ"); hz = e ? atoi(e) : 60;
+               if (hz < 30 || hz > 240) hz = 60; }
+    return hz;
 }
 
 static DWORD WINAPI frame_clock(LPVOID)
@@ -235,30 +295,25 @@ static DWORD WINAPI frame_clock(LPVOID)
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "ps3recomp";
 
-    int rsx_ok;
-    if (rsx_live_draw_enabled()) {
-        sm::early_env(); /* RENDERSCALE_PATCH */ rsx_ok = (rsx_null_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
-        if (rsx_ok && rsx_live_draw_init(rsx_null_backend_get_hwnd(), 1920, 1080, /* SIZEFIX_PATCH */
-                                         rsx_live_guest_ptr, nullptr) == 0) {
-            s_rsx_live = 1;
-            rsx_null_backend_suppress_present(1);
-            fprintf(stderr, "[rsx] live-draw engine up (D3D12); GDI present suppressed\n");
-        } else {
-            fprintf(stderr, "[rsx] live-draw init FAILED -- falling back to the D3D12 backend\n");
-            rsx_ok = (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
-        }
-    } else {
-        rsx_ok = (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
-    }
+    int rsx_ok = (rsx_init_window(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
     fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME,
             rsx_ok ? "OK -- window open" : "FAILED");
 
     unsigned  last_flip = 0;
-    ULONGLONG next_tick = GetTickCount64();
+    /* Tick period in QPC units. 60 Hz is the PS3's vblank; jj_tick_hz() lets
+     * the settings raise it (the game paces its frames on vblank). */
+    LARGE_INTEGER qf, qn; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&qn);
+    long long next_tick = qn.QuadPart;
 
     for (;;) {
-        Sleep(4);
-        ULONGLONG now = GetTickCount64();
+        /* Wait on the FIFO kick event, not a flat Sleep(4): the runtime
+         * signals it when the guest needs the walker now (a dry fence queue,
+         * a ring recycle, and, opted in, an SPU write of put). Nothing kicks:
+         * the same 4 ms. GCM_FIFO_KICK=0 restores the plain sleep. */
+        cellGcm_fifo_kick_wait(2);
+        QueryPerformanceCounter(&qn);
+        long long now = qn.QuadPart;
+        const long long period = qf.QuadPart / jj_tick_hz();
 
         int fired = 0;
         while ((long long)(now - next_tick) >= 0 && fired < 240) {
@@ -277,10 +332,18 @@ static DWORD WINAPI frame_clock(LPVOID)
              * labels the game's per-frame logic blocks on, so it has to keep
              * advancing at 60 Hz even while present() throttles. */
             if (rsx_ok) cellGcm_rsx_process_fifo();
-            next_tick += 16;             /* ~60 Hz */
+            next_tick += period;
             fired++;
         }
         if (fired >= 240) next_tick = now;   /* fell too far behind -- resync */
+        { /* JJ_FPSLOG=1: guest flips per second, once a second. */
+          static int on = -1; static long long t0 = 0; static unsigned f0 = 0;
+          if (on < 0) on = getenv("JJ_FPSLOG") ? 1 : 0;
+          if (on && now - t0 >= qf.QuadPart) {
+              unsigned f = cellGcm_flip_request_count();
+              fprintf(stderr, "[fps] guest %u flips/s (tick %d Hz)\n", f - f0, jj_tick_hz());
+              t0 = now; f0 = f; } }
+        if (auto poll = port_extension()->frame_poll) poll();
 
         /* Drain at the outer cadence too, not only on the 16 ms tick: titles
          * fence every render pass on a label the drain writes, and one wave of
@@ -293,7 +356,7 @@ static DWORD WINAPI frame_clock(LPVOID)
             }
             cellGcm_rsx_process_fifo();
 
-            if (rsx_pump_messages() != 0) {
+            if (rsx_pump() != 0) {
                 rsx_ok = 0;              /* window closed */
                 /* ...so quit, as the console's Quit Game does, instead of
                  * leaving the game running with no window. */
@@ -308,7 +371,7 @@ static DWORD WINAPI frame_clock(LPVOID)
                 present_guest_frame();
                 last_flip = fc;
             } else if (fc == 0) {
-                rsx_present_frame();
+                rsx_present();
             }
         }
     }
@@ -381,11 +444,17 @@ static bool alloc_guest_vm(void)
      * takes page-aligned addresses only. glibc serves an allocation this big
      * from its own mmap chunk and returns a pointer 16 bytes past the page
      * start, so every commit failed with EINVAL and sys_memory_allocate
-     * answered ENOMEM to every call. mmap's base is page-aligned and zeroed. */
-    void* p = mmap(NULL, VM_SIZE, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    vm_base = (p == MAP_FAILED) ? nullptr : (uint8_t*)p;
+     * answered ENOMEM to every call. And 4 GB aligned, not merely page
+     * aligned: the HLE recovers guest addresses by truncating host pointers
+     * to 32 bits, as vm_init() guarantees for the toolkit's own arena (see
+     * guest_arena.h). */
+    vm_base = guest_arena_map(VM_SIZE);
     ppu_vm_size = 0;              /* the whole space is backed; no OOB guard needed */
+    if (vm_base && ((uintptr_t)vm_base & 0xFFFFFFFFu)) {
+        fprintf(stderr, "guest arena at %p is not 4 GB aligned\n", (void*)vm_base);
+        guest_arena_unmap(vm_base, VM_SIZE);
+        vm_base = nullptr;
+    }
 #endif
     return vm_base != nullptr;
 }
@@ -449,10 +518,73 @@ static int run_guest(uint32_t entry, uint32_t stack_top)
 static int run_guest(uint32_t entry, uint32_t stack_top) { return ppu_run(entry, stack_top); }
 #endif
 
+/* Registered with atexit when an extension has a stop callback; the flag keeps
+ * it to one call even if exit is reached twice. */
+static void port_extension_stop_once(void)
+{
+    static std::atomic<bool> stopped{false};
+    if (stopped.exchange(true)) return;
+    if (auto stop = port_extension()->stop) stop();
+}
+
+/* Jetpack Joyride defaults, so the exe runs on its own (double-click). Each is
+ * only set when the environment does not already name it.
+ *   - finds game\EBOOT.ELF and vfs\ next to the exe or one folder up (build\)
+ *   - SPU_*: the MultiStream mixer runs the ATRAC decoder it loads from
+ *     /dev_flash at run time (no lift exists for it, so it is interpreted)
+ *     and recurses deeply; these keep it alive. */
+static char s_default_elf[MAX_PATH];
+static void set_default(const char* name, const char* value)
+{
+    if (!getenv(name)) {
+        char kv[MAX_PATH + 64];
+        snprintf(kv, sizeof kv, "%s=%s", name, value);
+        _putenv(kv);
+    }
+}
+static const char* jj_defaults(void)
+{
+    char exe[MAX_PATH];
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    char* slash = strrchr(exe, '\\');
+    if (slash) *slash = 0;
+    char root[MAX_PATH] = "";
+    for (int up = 0; up < 2 && !root[0]; up++) {
+        char probe[MAX_PATH];
+        snprintf(probe, sizeof probe, "%s%s\\game\\EBOOT.ELF", exe, up ? "\\.." : "");
+        if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) {
+            snprintf(root, sizeof root, "%s%s", exe, up ? "\\.." : "");
+            strncpy(s_default_elf, probe, MAX_PATH - 1);
+        }
+    }
+    if (root[0]) {
+        char p[MAX_PATH + 32];
+        snprintf(p, sizeof p, "%s\\vfs\\bdvd", root);      set_default("PS3_VFS_ROOT", p);
+        snprintf(p, sizeof p, "%s\\vfs\\hdd0", root);      set_default("PS3_HDD0_ROOT", p);
+        snprintf(p, sizeof p, "%s\\vfs\\hdd1", root);      set_default("PS3_HDD1_ROOT", p);
+        snprintf(p, sizeof p, "%s\\vfs\\dev_flash", root); set_default("PS3_DEV_FLASH", p);
+        SetCurrentDirectoryA(root);
+    }
+    set_default("PS3_TITLE", "Jetpack Joyride Deluxe");
+    set_default("SPU_INTERP_UNLIFTED", "1");
+    set_default("SPU_TAILRET", "1");
+    set_default("SPU_HOST_STACK_BIG", "1");
+    set_default("SPU_HOST_DEPTH_MAX", "500000");
+    set_default("SPU_DMA_LAX", "1");
+    return s_default_elf[0] ? s_default_elf : NULL;
+}
+
 int main(int argc, char** argv)
 {
+    const char* found_elf = jj_defaults();
+    static char* argv2[3];
+    if (argc < 2 && found_elf) {
+        argv2[0] = argv[0]; argv2[1] = (char*)found_elf; argv2[2] = NULL;
+        argv = argv2; argc = 2;
+    }
     if (argc < 2) {
-        printf("usage: %s <PPU ELF>\n", argv[0]);
+        MessageBoxA(NULL, "game\\EBOOT.ELF not found. Run scripts\\prepare_game.ps1 first.",
+                    "Jetpack Joyride Deluxe", MB_ICONERROR);
         return 2;
     }
 
@@ -466,6 +598,9 @@ int main(int argc, char** argv)
 #endif
 
     printf("=== ps3recomp game runner ===\n");
+
+    /* Build extensions (port_extension.h): null unless one is registered. */
+    if (auto prepare = port_extension()->prepare) prepare(argv[1]);
 
     if (!alloc_guest_vm()) {
         fprintf(stderr, "ERROR: could not allocate the guest address space\n");
@@ -491,6 +626,9 @@ int main(int argc, char** argv)
     /* Install the guest-callback hook, then start the frame clock. It no-ops
      * until the title registers its vblank and flip handlers during init. */
     g_ps3_guest_caller = harness_guest_caller;
+    if (auto start = port_extension()->start) start(argv[1]);
+    /* stop runs once at process exit, whichever path ends the run. */
+    if (port_extension()->stop) std::atexit(port_extension_stop_once);
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
 
     printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n",
